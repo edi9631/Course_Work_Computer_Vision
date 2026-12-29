@@ -1,0 +1,177 @@
+import cv2
+import numpy as np
+import math
+import os
+import sys
+
+base_dir = os.path.dirname(os.path.abspath(__file__))
+model_path = os.path.join(base_dir, "yolo26.onnx")
+video_path = os.path.join(base_dir, "people_walking.mp4")
+
+CONF_THRESH = 0.35
+NMS_THRESH = 0.55
+MAX_MISSED = 150
+MIN_HITS = 5
+GAP = 10
+
+if not os.path.exists(model_path):
+    sys.exit("Error: Place 'yolo26.onnx' in the same folder.")
+
+net = cv2.dnn.readNetFromONNX(model_path)
+
+def detect_people(img):
+    img_h, img_w = img.shape[:2]
+    x_factor, y_factor = img_w / 640.0, img_h / 640.0
+
+    blob = cv2.dnn.blobFromImage(img, 1 / 255.0, (640, 640), swapRB=True, crop=False)
+    net.setInput(blob)
+    outputs = net.forward()
+
+    out = outputs[0] if isinstance(outputs, (list, tuple)) else outputs
+    if out.ndim == 3:
+        out = out[0]
+
+    boxes = []
+
+    if out.shape[1] == 6:
+        for x1, y1, x2, y2, conf, cls_id in out:
+            if int(cls_id) == 0 and conf >= CONF_THRESH:   # class 0 = person
+                boxes.append([int(x1 * x_factor), int(y1 * y_factor),
+                              int((x2 - x1) * x_factor), int((y2 - y1) * y_factor)])
+        return boxes
+
+    preds = out.T if out.shape[0] == 84 else out
+    scores = preds[:, 4:] if out.shape[0] == 84 else preds[:, 5:]
+    class_ids = np.argmax(scores, axis=1)
+    confs = scores[np.arange(len(scores)), class_ids]
+    if out.shape[0] != 84:
+        confs = preds[:, 4] * confs
+
+    mask = (class_ids == 0) & (confs >= CONF_THRESH)
+    preds, confs = preds[mask], confs[mask]
+
+    all_boxes = []
+    for cx, cy, bw, bh in preds[:, :4]:
+        all_boxes.append([int((cx - 0.5 * bw) * x_factor), int((cy - 0.5 * bh) * y_factor),
+                          int(bw * x_factor), int(bh * y_factor)])
+
+    if all_boxes:
+        keep = cv2.dnn.NMSBoxes(all_boxes, confs.tolist(), CONF_THRESH, NMS_THRESH)
+        for i in np.array(keep).flatten():
+            boxes.append(all_boxes[i])
+    return boxes
+
+if not os.path.exists(video_path):
+    sys.exit(f"Error: '{os.path.basename(video_path)}' not found.")
+
+cap = cv2.VideoCapture(video_path)
+fps_in = cap.get(cv2.CAP_PROP_FPS) or 30.0
+width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+mid_x = width // 2     # the middle line
+
+MAX_DIST = math.hypot(width, height) * 0.12
+
+writer = cv2.VideoWriter(os.path.join(base_dir, "result_people_walking.mp4"),
+                         cv2.VideoWriter_fourcc(*"mp4v"), fps_in, (width, height))
+
+people = {}
+next_id = 1
+left_to_right = 0
+right_to_left = 0
+
+while True:
+    ok, frame = cap.read()
+    if not ok:
+        break
+
+    boxes = detect_people(frame)
+    centers = [(x + w // 2, y + h // 2) for (x, y, w, h) in boxes]
+
+    pairs = []
+    for pid, p in people.items():
+        guess_x = p["cx"] + p["speed_x"] * min(p["missed"], 15)
+        guess_y = p["cy"] + p["speed_y"] * min(p["missed"], 15)
+        search_radius = MAX_DIST * (1 + 0.1 * min(p["missed"], 15))
+        for i, (cx, cy) in enumerate(centers):
+            dist = math.hypot(cx - guess_x, cy - guess_y)
+            if dist < search_radius:
+                pairs.append((dist, pid, i))
+
+    pairs.sort()
+    used_ids = set()
+    used_boxes = set()
+    for dist, pid, i in pairs:
+        if pid in used_ids or i in used_boxes:
+            continue
+        used_ids.add(pid)
+        used_boxes.add(i)
+
+        cx, cy = centers[i]
+        p = people[pid]
+        frames_gap = p["missed"] + 1
+        p["speed_x"] = 0.7 * p["speed_x"] + 0.3 * (cx - p["cx"]) / frames_gap
+        p["speed_y"] = 0.7 * p["speed_y"] + 0.3 * (cy - p["cy"]) / frames_gap
+        p["cx"], p["cy"] = cx, cy
+        p["hits"] += 1
+        p["missed"] = 0
+        p["box"] = boxes[i]
+
+        if cx < mid_x - GAP:
+            new_side = "left"
+        elif cx > mid_x + GAP:
+            new_side = "right"
+        else:
+            new_side = p["side"]
+
+        if p["hits"] >= MIN_HITS:
+            if p["side"] == "left" and new_side == "right":
+                left_to_right += 1
+            elif p["side"] == "right" and new_side == "left":
+                right_to_left += 1
+        p["side"] = new_side
+
+    for i, (cx, cy) in enumerate(centers):
+        if i in used_boxes:
+            continue
+        if cx < mid_x - GAP:
+            side = "left"
+        elif cx > mid_x + GAP:
+            side = "right"
+        else:
+            side = None
+        people[next_id] = {"cx": cx, "cy": cy, "speed_x": 0.0, "speed_y": 0.0,
+                           "side": side, "hits": 1, "missed": 0, "box": boxes[i]}
+        used_ids.add(next_id)
+        next_id += 1
+
+    for pid in list(people.keys()):
+        if pid not in used_ids:
+            people[pid]["missed"] += 1
+            if people[pid]["missed"] > MAX_MISSED:
+                del people[pid]
+
+    for pid, p in people.items():
+        if p["missed"] > 0:
+            continue
+        x, y, w, h = p["box"]
+        cv2.rectangle(frame, (x, y), (x + w, y + h), (0, 255, 0), 2)
+        cv2.circle(frame, (p["cx"], p["cy"]), 4, (0, 0, 255), -1)
+        cv2.putText(frame, f"ID {pid}", (x, max(60, y - 5)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
+
+    cv2.line(frame, (mid_x, 0), (mid_x, height), (255, 0, 255), 2)
+    cv2.rectangle(frame, (0, 0), (width, 40), (30, 30, 30), -1)
+    cv2.putText(frame, f"Left -> Right: {left_to_right}   Right -> Left: {right_to_left}",
+                (10, 27), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+
+    writer.write(frame)
+    cv2.imshow("People Counter (ESC to stop)", frame)
+    if cv2.waitKey(1) & 0xFF == 27:
+        break
+
+cap.release()
+writer.release()
+cv2.destroyAllWindows()
+
+print(f"Left -> Right: {left_to_right} | Right -> Left: {right_to_left}")
